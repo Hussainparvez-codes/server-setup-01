@@ -165,12 +165,10 @@ function validateEventData(data) {
     return "Some fields exceed the allowed character limit.";
   }
 
-  // Validate exact calendar date
   if (!isValidDateFormat(eventDate)) {
     return "Please enter a valid event date.";
   }
 
-  // Prevent past dates
   const selectedDate = new Date(`${eventDate}T00:00:00`);
 
   const today = new Date();
@@ -180,7 +178,6 @@ function validateEventData(data) {
     return "Event date cannot be in the past.";
   }
 
-  // Validate image URL
   try {
     const imageURL = new URL(thumbnail.trim());
 
@@ -260,7 +257,7 @@ app.post("/api/newsletter", async (req, res) => {
       });
     }
 
-    const result = await subscribersCollection.insertOne({
+    await subscribersCollection.insertOne({
       email: normalizedEmail,
       subscribedAt: new Date(),
     });
@@ -744,6 +741,48 @@ app.get("/api/events/:id", async (req, res) => {
       message: "Failed to fetch event details.",
     });
   }
+});
+
+// ======================================
+// API NOT FOUND HANDLER
+// ======================================
+
+app.use((req, res) => {
+  return res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// ======================================
+// GLOBAL ERROR HANDLER
+// ======================================
+
+app.use((error, req, res, next) => {
+  console.error("Global API error:", error.message);
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid JSON request body.",
+    });
+  }
+
+  if (error.type === "entity.too.large" || error.status === 413) {
+    return res.status(413).json({
+      success: false,
+      message: "Request body is too large.",
+    });
+  }
+
+  return res.status(500).json({
+    success: false,
+    message: "Internal server error. Please try again later.",
+  });
 });
 
 // ======================================
