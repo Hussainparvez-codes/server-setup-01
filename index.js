@@ -19,7 +19,7 @@ app.use(
   })
 );
 
-app.use(express.json());
+app.use(express.json({ limit: "10kb" }));
 
 // ======================================
 // MONGODB CONNECTION
@@ -61,7 +61,14 @@ async function verifyAuth(req, res, next) {
       });
     }
 
-    const token = authHeader.slice(7);
+    const token = authHeader.slice(7).trim();
+
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication token is missing.",
+      });
+    }
 
     const { payload } = await jwtVerify(token, JWKS, {
       issuer: authURL,
@@ -81,7 +88,7 @@ async function verifyAuth(req, res, next) {
       name: payload.name,
     };
 
-    next();
+    return next();
   } catch (error) {
     console.error("JWT verification failed:", error.message);
 
@@ -93,10 +100,37 @@ async function verifyAuth(req, res, next) {
 }
 
 // ======================================
+// EVENT DATE VALIDATION
+// ======================================
+
+function isValidDateFormat(dateString) {
+  if (
+    typeof dateString !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(dateString)
+  ) {
+    return false;
+  }
+
+  const [year, month, day] = dateString.split("-").map(Number);
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+// ======================================
 // EVENT VALIDATION
 // ======================================
 
 function validateEventData(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return "Invalid request data.";
+  }
+
   const {
     title,
     description,
@@ -122,21 +156,33 @@ function validateEventData(data) {
     return "Please fill in all fields.";
   }
 
-  const selectedDate = new Date(`${eventDate}T00:00:00`);
-  const today = new Date();
-
-  today.setHours(0, 0, 0, 0);
-
   if (
-    Number.isNaN(selectedDate.getTime()) ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(eventDate) ||
-    selectedDate < today
+    title.trim().length > 150 ||
+    description.trim().length > 5000 ||
+    type.trim().length > 100 ||
+    location.trim().length > 250
   ) {
-    return "Event date cannot be in the past or invalid.";
+    return "Some fields exceed the allowed character limit.";
   }
 
+  // Validate exact calendar date
+  if (!isValidDateFormat(eventDate)) {
+    return "Please enter a valid event date.";
+  }
+
+  // Prevent past dates
+  const selectedDate = new Date(`${eventDate}T00:00:00`);
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  if (selectedDate < today) {
+    return "Event date cannot be in the past.";
+  }
+
+  // Validate image URL
   try {
-    const imageURL = new URL(thumbnail);
+    const imageURL = new URL(thumbnail.trim());
 
     if (!["http:", "https:"].includes(imageURL.protocol)) {
       return "Please enter a valid image URL.";
@@ -176,14 +222,9 @@ app.get("/api/health", (req, res) => {
 
 app.post("/api/newsletter", async (req, res) => {
   try {
-    console.log("\n========== NEWSLETTER REQUEST ==========");
-
-    // Check request body
     const { email } = req.body || {};
 
     if (typeof email !== "string" || !email.trim()) {
-      console.log("Newsletter error: Email is missing");
-
       return res.status(400).json({
         success: false,
         message: "Please enter your email address.",
@@ -192,12 +233,9 @@ app.post("/api/newsletter", async (req, res) => {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // Validate email
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     if (!emailRegex.test(normalizedEmail)) {
-      console.log("Newsletter error: Invalid email");
-
       return res.status(400).json({
         success: false,
         message: "Please enter a valid email address.",
@@ -205,37 +243,27 @@ app.post("/api/newsletter", async (req, res) => {
     }
 
     if (!subscribersCollection) {
-      console.error("Newsletter error: MongoDB collection is not ready");
-
       return res.status(503).json({
         success: false,
         message: "Database is not ready. Please try again.",
       });
     }
 
-    // Check existing subscriber
     const existingSubscriber = await subscribersCollection.findOne({
       email: normalizedEmail,
     });
 
     if (existingSubscriber) {
-      console.log("Newsletter duplicate detected");
-
       return res.status(409).json({
         success: false,
         message: "This email is already subscribed!",
       });
     }
 
-    // Insert subscriber into MongoDB
     const result = await subscribersCollection.insertOne({
       email: normalizedEmail,
       subscribedAt: new Date(),
     });
-
-    console.log("Newsletter subscription saved!");
-    console.log("Inserted ID:", result.insertedId);
-    console.log("========================================\n");
 
     return res.status(201).json({
       success: true,
@@ -245,8 +273,6 @@ app.post("/api/newsletter", async (req, res) => {
     console.error("Newsletter error:", error);
 
     if (error.code === 11000) {
-      console.log("Newsletter duplicate detected by unique index");
-
       return res.status(409).json({
         success: false,
         message: "This email is already subscribed!",
@@ -266,15 +292,6 @@ app.post("/api/newsletter", async (req, res) => {
 
 app.post("/api/events", verifyAuth, async (req, res) => {
   try {
-    const {
-      title,
-      description,
-      type,
-      thumbnail,
-      location,
-      eventDate,
-    } = req.body;
-
     const validationError = validateEventData(req.body);
 
     if (validationError) {
@@ -283,6 +300,15 @@ app.post("/api/events", verifyAuth, async (req, res) => {
         message: validationError,
       });
     }
+
+    const {
+      title,
+      description,
+      type,
+      thumbnail,
+      location,
+      eventDate,
+    } = req.body;
 
     if (!req.user.id || !req.user.email) {
       return res.status(401).json({
@@ -295,7 +321,7 @@ app.post("/api/events", verifyAuth, async (req, res) => {
       title: title.trim(),
       description: description.trim(),
       type: type.trim(),
-      thumbnail: new URL(thumbnail).href,
+      thumbnail: new URL(thumbnail.trim()).href,
       location: location.trim(),
       eventDate,
       creatorId: req.user.id,
@@ -464,7 +490,7 @@ app.put("/api/events/:id", verifyAuth, async (req, res) => {
           title: title.trim(),
           description: description.trim(),
           type: type.trim(),
-          thumbnail: new URL(thumbnail).href,
+          thumbnail: new URL(thumbnail.trim()).href,
           location: location.trim(),
           eventDate,
           updatedAt: new Date(),
@@ -734,13 +760,11 @@ async function startServer() {
     joinedEventsCollection = db.collection("joinedEvents");
     subscribersCollection = db.collection("subscribers");
 
-    // Unique index: prevent duplicate event joins
     await joinedEventsCollection.createIndex(
       { userId: 1, eventId: 1 },
       { unique: true }
     );
 
-    // Unique index: prevent duplicate newsletter emails
     await subscribersCollection.createIndex(
       { email: 1 },
       { unique: true }
