@@ -1,105 +1,771 @@
+
 import express from "express";
+import cors from "cors";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
+import { jwtVerify, createRemoteJWKSet } from "jose";
+
+const app = express();
+const PORT = process.env.PORT || 8000;
+
+// ======================================
+// MIDDLEWARE
+// ======================================
+
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL,
+    credentials: true,
+  })
+);
+
+app.use(express.json());
+
+// ======================================
+// MONGODB CONNECTION
+// ======================================
 
 const client = new MongoClient(process.env.MONGODB_URI);
 
-export async function connectToMongoDB() {
+let db;
+let eventsCollection;
+let joinedEventsCollection;
+let subscribersCollection;
+
+// ======================================
+// BETTERAUTH JWT CONFIGURATION
+// ======================================
+
+const authURL = process.env.BETTER_AUTH_URL;
+
+if (!authURL) {
+  throw new Error("BETTER_AUTH_URL is missing from .env");
+}
+
+const JWKS = createRemoteJWKSet(
+  new URL("/api/auth/jwks", authURL)
+);
+
+// ======================================
+// JWT VERIFICATION MIDDLEWARE
+// ======================================
+
+async function verifyAuth(req, res, next) {
   try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader?.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Please login first.",
+      });
+    }
+
+    const token = authHeader.slice(7);
+
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: authURL,
+      audience: authURL,
+    });
+
+    if (!payload.sub) {
+      return res.status(401).json({
+        success: false,
+        message: "User information is missing from the token.",
+      });
+    }
+
+    req.user = {
+      id: payload.sub,
+      email: payload.email,
+      name: payload.name,
+    };
+
+    next();
+  } catch (error) {
+    console.error("JWT verification failed:", error.message);
+
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired token. Please login again.",
+    });
   }
 }
- const mongoClient = await connectToMongoDB();
- const db = mongoClient.db("Milestone-8-home-work");
- const collection = db.collection("products");
 
+// ======================================
+// EVENT VALIDATION
+// ======================================
 
-const app = express();
-const port = 8000;
+function validateEventData(data) {
+  const {
+    title,
+    description,
+    type,
+    thumbnail,
+    location,
+    eventDate,
+  } = data;
 
-const information = [
-  {
-    name: "John Doe",
-    age: 30,
-    city: "New York"
-  },
-  {
-    name: "Jane Smith",
-    age: 25,
-    city: "Los Angeles"
-  },
-  {
-    name: "Bob Johnson",
-    age: 35,
-    city: "Chicago"
-    },  {
-    name: "Alice Brown",
-    age: 28,
-    city: "Houston"
+  if (
+    typeof title !== "string" ||
+    !title.trim() ||
+    typeof description !== "string" ||
+    !description.trim() ||
+    typeof type !== "string" ||
+    !type.trim() ||
+    typeof thumbnail !== "string" ||
+    !thumbnail.trim() ||
+    typeof location !== "string" ||
+    !location.trim() ||
+    !eventDate
+  ) {
+    return "Please fill in all fields.";
   }
-];
 
+  const selectedDate = new Date(`${eventDate}T00:00:00`);
+  const today = new Date();
 
+  today.setHours(0, 0, 0, 0);
+
+  if (
+    Number.isNaN(selectedDate.getTime()) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(eventDate) ||
+    selectedDate < today
+  ) {
+    return "Event date cannot be in the past or invalid.";
+  }
+
+  try {
+    const imageURL = new URL(thumbnail);
+
+    if (!["http:", "https:"].includes(imageURL.protocol)) {
+      return "Please enter a valid image URL.";
+    }
+  } catch {
+    return "Please enter a valid image URL.";
+  }
+
+  return null;
+}
+
+// ======================================
+// HOME ROUTE
+// ======================================
 
 app.get("/", (req, res) => {
-  res.send("Hello World!");
+  res.json({
+    success: true,
+    message: "KindConnect API is running!",
+  });
 });
 
-app.get("/ph", (req, res) => {
-  res.send(information);
+// ======================================
+// HEALTH CHECK
+// ======================================
 
+app.get("/api/health", (req, res) => {
+  res.json({
+    success: true,
+    database: db ? "Connected" : "Disconnected",
+  });
 });
 
-app.post("/products", async (req, res) => {
-  res.send("POST request to the homepage");
-  const data = req.body;
-  const result = await productCollection.insertOne(data);
-  res.send(result);
+// ======================================
+// NEWSLETTER SUBSCRIPTION
+// ======================================
+
+app.post("/api/newsletter", async (req, res) => {
+  try {
+    console.log("\n========== NEWSLETTER REQUEST ==========");
+
+    // Check request body
+    const { email } = req.body || {};
+
+    if (typeof email !== "string" || !email.trim()) {
+      console.log("Newsletter error: Email is missing");
+
+      return res.status(400).json({
+        success: false,
+        message: "Please enter your email address.",
+      });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+
+    // Validate email
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (!emailRegex.test(normalizedEmail)) {
+      console.log("Newsletter error: Invalid email");
+
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid email address.",
+      });
+    }
+
+    if (!subscribersCollection) {
+      console.error("Newsletter error: MongoDB collection is not ready");
+
+      return res.status(503).json({
+        success: false,
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    // Check existing subscriber
+    const existingSubscriber = await subscribersCollection.findOne({
+      email: normalizedEmail,
+    });
+
+    if (existingSubscriber) {
+      console.log("Newsletter duplicate detected");
+
+      return res.status(409).json({
+        success: false,
+        message: "This email is already subscribed!",
+      });
+    }
+
+    // Insert subscriber into MongoDB
+    const result = await subscribersCollection.insertOne({
+      email: normalizedEmail,
+      subscribedAt: new Date(),
+    });
+
+    console.log("Newsletter subscription saved!");
+    console.log("Inserted ID:", result.insertedId);
+    console.log("========================================\n");
+
+    return res.status(201).json({
+      success: true,
+      message: "Thank you for subscribing!",
+    });
+  } catch (error) {
+    console.error("Newsletter error:", error);
+
+    if (error.code === 11000) {
+      console.log("Newsletter duplicate detected by unique index");
+
+      return res.status(409).json({
+        success: false,
+        message: "This email is already subscribed!",
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong. Please try again.",
+    });
+  }
 });
-app.get("/products", async (req, res) => {
-  const result = await productCollection.find().toArray();
-  res.send(result);
+
+// ======================================
+// CREATE EVENT
+// ======================================
+
+app.post("/api/events", verifyAuth, async (req, res) => {
+  try {
+    const {
+      title,
+      description,
+      type,
+      thumbnail,
+      location,
+      eventDate,
+    } = req.body;
+
+    const validationError = validateEventData(req.body);
+
+    if (validationError) {
+      return res.status(400).json({
+        success: false,
+        message: validationError,
+      });
+    }
+
+    if (!req.user.id || !req.user.email) {
+      return res.status(401).json({
+        success: false,
+        message: "User information is missing from the token.",
+      });
+    }
+
+    const newEvent = {
+      title: title.trim(),
+      description: description.trim(),
+      type: type.trim(),
+      thumbnail: new URL(thumbnail).href,
+      location: location.trim(),
+      eventDate,
+      creatorId: req.user.id,
+      creatorEmail: req.user.email,
+      createdAt: new Date(),
+    };
+
+    const result = await eventsCollection.insertOne(newEvent);
+
+    return res.status(201).json({
+      success: true,
+      message: "Event created successfully!",
+      eventId: result.insertedId,
+    });
+  } catch (error) {
+    console.error("Create event error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong while creating the event.",
+    });
+  }
 });
-app.get("/products/:id", async (req, res) => {
-  const id = req.params.id;
 
-  const query = { _id: new ObjectId(id) };
+// ======================================
+// GET MY CREATED EVENTS
+// ======================================
 
-  const result = await productCollection.findOne(query);
+app.get("/api/my-events", verifyAuth, async (req, res) => {
+  try {
+    const events = await eventsCollection
+      .find({ creatorId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray();
 
-  res.send(result);
-}); 
-app.patch("/products/:id", async (req, res) => {
-  const id = req.params.id;
+    return res.status(200).json({
+      success: true,
+      message: "Your events fetched successfully.",
+      events,
+      count: events.length,
+    });
+  } catch (error) {
+    console.error("Fetch my events error:", error);
 
-  const filter = { _id: new ObjectId(id) };
-
-  const updatedDoc = {
-    $set: req.body
-  };
-
-  const result = await productCollection.updateOne(filter, updatedDoc);
-
-  res.send(result);
-});
-app.delete("/products/:id", async (req, res) => {
-  const id = req.params.id;
-
-  const query = { _id: new ObjectId(id) };
-
-  const result = await productCollection.deleteOne(query);
-
-  res.send(result);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch your events.",
+    });
+  }
 });
 
-app.listen(port, () => {
-  console.log(`Example app listening on port ${port}`);
+// ======================================
+// GET RECENT 6 UPCOMING EVENTS
+// HOME PAGE
+// ======================================
+
+app.get("/api/recent-events", async (req, res) => {
+  try {
+    const today = new Date();
+
+    const todayString = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
+
+    const events = await eventsCollection
+      .find({
+        eventDate: { $gte: todayString },
+      })
+      .sort({ createdAt: -1 })
+      .limit(6)
+      .toArray();
+
+    return res.status(200).json({
+      success: true,
+      events,
+      count: events.length,
+    });
+  } catch (error) {
+    console.error("Fetch recent events error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch recent events.",
+    });
+  }
 });
 
+// ======================================
+// GET ALL UPCOMING EVENTS
+// ======================================
 
+app.get("/api/events", async (req, res) => {
+  try {
+    const today = new Date();
 
+    const todayString = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
 
+    const events = await eventsCollection
+      .find({
+        eventDate: { $gte: todayString },
+      })
+      .sort({ eventDate: 1 })
+      .toArray();
+
+    return res.status(200).json({
+      success: true,
+      events,
+      count: events.length,
+    });
+  } catch (error) {
+    console.error("Fetch events error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch upcoming events.",
+    });
+  }
+});
+
+// ======================================
+// UPDATE MY EVENT
+// ======================================
+
+app.put("/api/events/:id", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid event ID.",
+      });
+    }
+
+    const validationError = validateEventData(req.body);
+
+    if (validationError) {
+      return res.status(400).json({
+        success: false,
+        message: validationError,
+      });
+    }
+
+    const {
+      title,
+      description,
+      type,
+      thumbnail,
+      location,
+      eventDate,
+    } = req.body;
+
+    const result = await eventsCollection.updateOne(
+      {
+        _id: new ObjectId(id),
+        creatorId: req.user.id,
+      },
+      {
+        $set: {
+          title: title.trim(),
+          description: description.trim(),
+          type: type.trim(),
+          thumbnail: new URL(thumbnail).href,
+          location: location.trim(),
+          eventDate,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Event not found or you are not authorized to update it.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Event updated successfully!",
+    });
+  } catch (error) {
+    console.error("Update event error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update event.",
+    });
+  }
+});
+
+// ======================================
+// DELETE MY EVENT
+// ======================================
+
+app.delete("/api/events/:id", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid event ID.",
+      });
+    }
+
+    const result = await eventsCollection.deleteOne({
+      _id: new ObjectId(id),
+      creatorId: req.user.id,
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Event not found or you are not authorized to delete it.",
+      });
+    }
+
+    await joinedEventsCollection.deleteMany({
+      eventId: id,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Event deleted successfully!",
+    });
+  } catch (error) {
+    console.error("Delete event error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete event.",
+    });
+  }
+});
+
+// ======================================
+// JOIN EVENT
+// ======================================
+
+app.post("/api/events/:id/join", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.id;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid event ID.",
+      });
+    }
+
+    const event = await eventsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!event) {
+      return res.status(404).json({
+        success: false,
+        message: "Event not found.",
+      });
+    }
+
+    const today = new Date();
+
+    const todayString = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
+
+    if (event.eventDate < todayString) {
+      return res.status(400).json({
+        success: false,
+        message: "This event has already passed.",
+      });
+    }
+
+    const existingJoin = await joinedEventsCollection.findOne({
+      userId,
+      eventId: id,
+    });
+
+    if (existingJoin) {
+      return res.status(409).json({
+        success: false,
+        message: "You have already joined this event.",
+      });
+    }
+
+    await joinedEventsCollection.insertOne({
+      userId,
+      eventId: id,
+      joinedAt: new Date(),
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "You have successfully joined the event!",
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "You have already joined this event.",
+      });
+    }
+
+    console.error("Join Event Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to join event.",
+    });
+  }
+});
+
+// ======================================
+// GET MY JOINED EVENTS
+// ======================================
+
+app.get("/api/joined-events", verifyAuth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+
+    const joinedRecords = await joinedEventsCollection
+      .find({ userId })
+      .sort({ joinedAt: -1 })
+      .toArray();
+
+    if (joinedRecords.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "You have not joined any events yet.",
+        events: [],
+        count: 0,
+      });
+    }
+
+    const eventIds = joinedRecords
+      .filter((record) => ObjectId.isValid(record.eventId))
+      .map((record) => new ObjectId(record.eventId));
+
+    const events = await eventsCollection
+      .find({
+        _id: { $in: eventIds },
+      })
+      .toArray();
+
+    const joinedEvents = events
+      .map((event) => {
+        const joinedRecord = joinedRecords.find(
+          (record) => record.eventId === event._id.toString()
+        );
+
+        return {
+          ...event,
+          joinedAt: joinedRecord?.joinedAt || null,
+        };
+      })
+      .sort((a, b) => a.eventDate.localeCompare(b.eventDate));
+
+    return res.status(200).json({
+      success: true,
+      message: "Joined events fetched successfully.",
+      events: joinedEvents,
+      count: joinedEvents.length,
+    });
+  } catch (error) {
+    console.error("Fetch joined events error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch joined events.",
+    });
+  }
+});
+
+// ======================================
+// GET SINGLE EVENT DETAILS
+// ======================================
+
+app.get("/api/events/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid event ID.",
+      });
+    }
+
+    const event = await eventsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!event) {
+      return res.status(404).json({
+        success: false,
+        message: "Event not found.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      event,
+    });
+  } catch (error) {
+    console.error("Fetch event details error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch event details.",
+    });
+  }
+});
+
+// ======================================
+// START SERVER
+// ======================================
+
+async function startServer() {
+  try {
+    await client.connect();
+
+    db = client.db(process.env.DB_NAME || "kindconnect");
+
+    eventsCollection = db.collection("events");
+    joinedEventsCollection = db.collection("joinedEvents");
+    subscribersCollection = db.collection("subscribers");
+
+    // Unique index: prevent duplicate event joins
+    await joinedEventsCollection.createIndex(
+      { userId: 1, eventId: 1 },
+      { unique: true }
+    );
+
+    // Unique index: prevent duplicate newsletter emails
+    await subscribersCollection.createIndex(
+      { email: 1 },
+      { unique: true }
+    );
+
+    const collections = await db
+      .listCollections({}, { nameOnly: true })
+      .toArray();
+
+    console.log("================================");
+    console.log("MongoDB connected successfully!");
+    console.log("Database:", db.databaseName);
+    console.log(
+      "Collections:",
+      collections.map((collection) => collection.name)
+    );
+    console.log("================================");
+
+    app.listen(PORT, () => {
+      console.log(`KindConnect server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+  }
+}
+
+startServer();
