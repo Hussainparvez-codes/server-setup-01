@@ -90,7 +90,13 @@ async function verifyAuth(req, res, next) {
 
     return next();
   } catch (error) {
-    console.error("JWT verification failed:", error.message);
+    console.error("========== JWT VERIFICATION ERROR ==========");
+    console.error("Error name:", error.name);
+    console.error("Error message:", error.message);
+    console.error("Error code:", error.code);
+    console.error("Error cause:", error.cause);
+    console.error("Full error:", error);
+    console.error("============================================");
 
     return res.status(401).json({
       success: false,
