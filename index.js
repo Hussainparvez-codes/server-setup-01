@@ -765,7 +765,11 @@ app.use((error, req, res, next) => {
     return next(error);
   }
 
-  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+  if (
+    error instanceof SyntaxError &&
+    error.status === 400 &&
+    "body" in error
+  ) {
     return res.status(400).json({
       success: false,
       message: "Invalid JSON request body.",
@@ -799,11 +803,39 @@ async function startServer() {
     joinedEventsCollection = db.collection("joinedEvents");
     subscribersCollection = db.collection("subscribers");
 
+    // ======================================
+    // DATABASE INDEXES
+    // ======================================
+
+    // Prevent duplicate event joins
     await joinedEventsCollection.createIndex(
       { userId: 1, eventId: 1 },
       { unique: true }
     );
 
+    // Improve joined events query and sorting
+    await joinedEventsCollection.createIndex({
+      userId: 1,
+      joinedAt: -1,
+    });
+
+    // Improve My Events query and sorting
+    await eventsCollection.createIndex({
+      creatorId: 1,
+      createdAt: -1,
+    });
+
+    // Improve upcoming events query and sorting
+    await eventsCollection.createIndex({
+      eventDate: 1,
+    });
+
+    // Improve recent events query and sorting
+    await eventsCollection.createIndex({
+      createdAt: -1,
+    });
+
+    // Prevent duplicate newsletter emails
     await subscribersCollection.createIndex(
       { email: 1 },
       { unique: true }
@@ -820,6 +852,7 @@ async function startServer() {
       "Collections:",
       collections.map((collection) => collection.name)
     );
+    console.log("Database indexes created successfully!");
     console.log("================================");
 
     app.listen(PORT, () => {
