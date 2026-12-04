@@ -11,13 +11,29 @@ const PORT = process.env.PORT || 8000;
 // ======================================
 // MIDDLEWARE
 // ======================================
+const allowedOrigins = [
+  "http://localhost:3000",
+  "https://kindconnect-client-01.vercel.app",
+];
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL,
+    origin: function (origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error("Not allowed by CORS"));
+      }
+    },
     credentials: true,
   })
 );
+// app.use(
+//   cors({
+//     origin: process.env.CLIENT_URL,
+//     credentials: true,
+//   })
+// );
 
 app.use(express.json({ limit: "10kb" }));
 
