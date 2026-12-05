@@ -722,6 +722,59 @@ app.post("/api/events/:id/join", verifyAuth, async (req, res) => {
 });
 
 // ======================================
+// LEAVE EVENT
+// ======================================
+
+app.delete("/api/events/:id/leave", verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.id;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid event ID.",
+      });
+    }
+
+    const event = await eventsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!event) {
+      return res.status(404).json({
+        success: false,
+        message: "Event not found.",
+      });
+    }
+
+    const result = await joinedEventsCollection.deleteOne({
+      userId,
+      eventId: id,
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "You have not joined this event.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "You have successfully left the event!",
+    });
+  } catch (error) {
+    console.error("Leave Event Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to leave event. Please try again.",
+    });
+  }
+});
+
+// ======================================
 // GET MY JOINED EVENTS
 // ======================================
 
@@ -865,4 +918,5 @@ app.use((error, req, res, next) => {
     message: "Internal server error. Please try again later.",
   });
 });
+
 export default app;
