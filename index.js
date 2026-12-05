@@ -9,32 +9,29 @@ const app = express();
 const PORT = process.env.PORT || 8000;
 
 // ======================================
-// MIDDLEWARE
+// CORS CONFIGURATION
 // ======================================
+
 const allowedOrigins = [
   "http://localhost:3000",
   "https://kindconnect-client-01.vercel.app",
 ];
 
-app.use(
-  cors({
-    origin: function (origin, callback) {
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        callback(new Error("Not allowed by CORS"));
-      }
-    },
-    credentials: true,
-  })
-);
-// app.use(
-//   cors({
-//     origin: process.env.CLIENT_URL,
-//     credentials: true,
-//   })
-// );
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
 
+    console.error("Blocked by CORS:", origin);
+    return callback(new Error("Not allowed by CORS"));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
+
+app.use(cors(corsOptions));
 app.use(express.json({ limit: "10kb" }));
 
 // ======================================
@@ -134,7 +131,6 @@ function isValidDateFormat(dateString) {
   }
 
   const [year, month, day] = dateString.split("-").map(Number);
-
   const date = new Date(Date.UTC(year, month - 1, day));
 
   return (
@@ -192,7 +188,6 @@ function validateEventData(data) {
   }
 
   const selectedDate = new Date(`${eventDate}T00:00:00`);
-
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
@@ -251,7 +246,6 @@ app.post("/api/newsletter", async (req, res) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
-
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     if (!emailRegex.test(normalizedEmail)) {
@@ -408,9 +402,7 @@ app.get("/api/recent-events", async (req, res) => {
     ].join("-");
 
     const events = await eventsCollection
-      .find({
-        eventDate: { $gte: todayString },
-      })
+      .find({ eventDate: { $gte: todayString } })
       .sort({ createdAt: -1 })
       .limit(6)
       .toArray();
@@ -445,9 +437,7 @@ app.get("/api/events", async (req, res) => {
     ].join("-");
 
     const events = await eventsCollection
-      .find({
-        eventDate: { $gte: todayString },
-      })
+      .find({ eventDate: { $gte: todayString } })
       .sort({ eventDate: 1 })
       .toArray();
 
@@ -565,9 +555,7 @@ app.delete("/api/events/:id", verifyAuth, async (req, res) => {
       });
     }
 
-    await joinedEventsCollection.deleteMany({
-      eventId: id,
-    });
+    await joinedEventsCollection.deleteMany({ eventId: id });
 
     return res.status(200).json({
       success: true,
@@ -691,9 +679,7 @@ app.get("/api/joined-events", verifyAuth, async (req, res) => {
       .map((record) => new ObjectId(record.eventId));
 
     const events = await eventsCollection
-      .find({
-        _id: { $in: eventIds },
-      })
+      .find({ _id: { $in: eventIds } })
       .toArray();
 
     const joinedEvents = events
@@ -829,35 +815,29 @@ async function startServer() {
     // DATABASE INDEXES
     // ======================================
 
-    // Prevent duplicate event joins
     await joinedEventsCollection.createIndex(
       { userId: 1, eventId: 1 },
       { unique: true }
     );
 
-    // Improve joined events query and sorting
     await joinedEventsCollection.createIndex({
       userId: 1,
       joinedAt: -1,
     });
 
-    // Improve My Events query and sorting
     await eventsCollection.createIndex({
       creatorId: 1,
       createdAt: -1,
     });
 
-    // Improve upcoming events query and sorting
     await eventsCollection.createIndex({
       eventDate: 1,
     });
 
-    // Improve recent events query and sorting
     await eventsCollection.createIndex({
       createdAt: -1,
     });
 
-    // Prevent duplicate newsletter emails
     await subscribersCollection.createIndex(
       { email: 1 },
       { unique: true }
