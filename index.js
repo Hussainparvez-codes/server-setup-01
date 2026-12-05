@@ -6,7 +6,24 @@ import { MongoClient, ObjectId } from "mongodb";
 import { jwtVerify, createRemoteJWKSet } from "jose";
 
 const app = express();
-const PORT = process.env.PORT || 8000;
+
+// ======================================
+// ENVIRONMENT VALIDATION
+// ======================================
+
+const MONGODB_URI = process.env.MONGODB_URI;
+const DB_NAME = process.env.DB_NAME || "kindconnect";
+const AUTH_URL = process.env.BETTER_AUTH_URL;
+
+if (!MONGODB_URI) {
+  throw new Error("MONGODB_URI is missing.");
+}
+
+if (!AUTH_URL) {
+  throw new Error("BETTER_AUTH_URL is missing.");
+}
+
+const authURL = new URL(AUTH_URL).origin;
 
 // ======================================
 // CORS CONFIGURATION
@@ -17,43 +34,105 @@ const allowedOrigins = [
   "https://kindconnect-client-01.vercel.app",
 ];
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
 
-    console.error("Blocked by CORS:", origin);
-    return callback(new Error("Not allowed by CORS"));
-  },
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-};
+      console.error("Blocked by CORS:", origin);
+      return callback(new Error("Not allowed by CORS"));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
 
-app.use(cors(corsOptions));
 app.use(express.json({ limit: "10kb" }));
 
 // ======================================
 // MONGODB CONNECTION
 // ======================================
 
-const client = new MongoClient(process.env.MONGODB_URI);
+const client = new MongoClient(MONGODB_URI);
 
 let db;
 let eventsCollection;
 let joinedEventsCollection;
 let subscribersCollection;
+let dbConnectionPromise;
+
+async function connectDB() {
+  if (db) return db;
+
+  if (!dbConnectionPromise) {
+    dbConnectionPromise = (async () => {
+      await client.connect();
+
+      db = client.db(DB_NAME);
+
+      eventsCollection = db.collection("events");
+      joinedEventsCollection = db.collection("joinedEvents");
+      subscribersCollection = db.collection("subscribers");
+
+      await Promise.all([
+        joinedEventsCollection.createIndex(
+          { userId: 1, eventId: 1 },
+          { unique: true }
+        ),
+        joinedEventsCollection.createIndex({
+          userId: 1,
+          joinedAt: -1,
+        }),
+        eventsCollection.createIndex({
+          creatorId: 1,
+          createdAt: -1,
+        }),
+        eventsCollection.createIndex({ eventDate: 1 }),
+        eventsCollection.createIndex({ createdAt: -1 }),
+        subscribersCollection.createIndex(
+          { email: 1 },
+          { unique: true }
+        ),
+      ]);
+
+      console.log("MongoDB connected successfully!");
+      console.log("Database:", DB_NAME);
+
+      return db;
+    })().catch((error) => {
+      db = undefined;
+      eventsCollection = undefined;
+      joinedEventsCollection = undefined;
+      subscribersCollection = undefined;
+      dbConnectionPromise = null;
+      throw error;
+    });
+  }
+
+  return dbConnectionPromise;
+}
+
+// Connect database before processing API routes.
+app.use(async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error("Database connection error:", error);
+
+    return res.status(503).json({
+      success: false,
+      message: "Database connection failed. Please try again.",
+    });
+  }
+});
 
 // ======================================
 // BETTERAUTH JWT CONFIGURATION
 // ======================================
-
-const authURL = process.env.BETTER_AUTH_URL;
-
-if (!authURL) {
-  throw new Error("BETTER_AUTH_URL is missing from .env");
-}
 
 const JWKS = createRemoteJWKSet(
   new URL("/api/auth/jwks", authURL)
@@ -107,8 +186,6 @@ async function verifyAuth(req, res, next) {
     console.error("Error name:", error.name);
     console.error("Error message:", error.message);
     console.error("Error code:", error.code);
-    console.error("Error cause:", error.cause);
-    console.error("Full error:", error);
     console.error("============================================");
 
     return res.status(401).json({
@@ -255,13 +332,6 @@ app.post("/api/newsletter", async (req, res) => {
       });
     }
 
-    if (!subscribersCollection) {
-      return res.status(503).json({
-        success: false,
-        message: "Database is not ready. Please try again.",
-      });
-    }
-
     const existingSubscriber = await subscribersCollection.findOne({
       email: normalizedEmail,
     });
@@ -388,7 +458,6 @@ app.get("/api/my-events", verifyAuth, async (req, res) => {
 
 // ======================================
 // GET RECENT 6 UPCOMING EVENTS
-// HOME PAGE
 // ======================================
 
 app.get("/api/recent-events", async (req, res) => {
@@ -796,74 +865,4 @@ app.use((error, req, res, next) => {
     message: "Internal server error. Please try again later.",
   });
 });
-
-// ======================================
-// START SERVER
-// ======================================
-
-async function startServer() {
-  try {
-    await client.connect();
-
-    db = client.db(process.env.DB_NAME || "kindconnect");
-
-    eventsCollection = db.collection("events");
-    joinedEventsCollection = db.collection("joinedEvents");
-    subscribersCollection = db.collection("subscribers");
-
-    // ======================================
-    // DATABASE INDEXES
-    // ======================================
-
-    await joinedEventsCollection.createIndex(
-      { userId: 1, eventId: 1 },
-      { unique: true }
-    );
-
-    await joinedEventsCollection.createIndex({
-      userId: 1,
-      joinedAt: -1,
-    });
-
-    await eventsCollection.createIndex({
-      creatorId: 1,
-      createdAt: -1,
-    });
-
-    await eventsCollection.createIndex({
-      eventDate: 1,
-    });
-
-    await eventsCollection.createIndex({
-      createdAt: -1,
-    });
-
-    await subscribersCollection.createIndex(
-      { email: 1 },
-      { unique: true }
-    );
-
-    const collections = await db
-      .listCollections({}, { nameOnly: true })
-      .toArray();
-
-    console.log("================================");
-    console.log("MongoDB connected successfully!");
-    console.log("Database:", db.databaseName);
-    console.log(
-      "Collections:",
-      collections.map((collection) => collection.name)
-    );
-    console.log("Database indexes created successfully!");
-    console.log("================================");
-
-    app.listen(PORT, () => {
-      console.log(`KindConnect server running on port ${PORT}`);
-    });
-  } catch (error) {
-    console.error("Server startup failed:", error);
-    process.exit(1);
-  }
-}
-
-startServer();
+export default app;
